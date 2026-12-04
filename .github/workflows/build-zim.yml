@@ -1,0 +1,111 @@
+name: Build nLab ZIM
+
+on:
+  # schedule:
+  #   # Run monthly on the 1st at 04:00 UTC
+  #   - cron: "0 4 1 * *"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish the built .zim to GitHub Releases"
+        type: boolean
+        default: true
+      tag:
+        description: "Optional release tag override (default: vYYYY-MM-DD)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-zim
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout nlab-zim
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Shallow-clone nlab-content-html
+        run: |
+          git clone --depth 1 https://github.com/ncatlab/nlab-content-html.git nlab-content-html
+
+      - name: Extract snapshot metadata
+        id: meta
+        run: |
+          SNAPSHOT_DATE=$(git -C nlab-content-html log -1 --format=%cs)
+          YEAR_MONTH=${SNAPSHOT_DATE:0:7}
+          UPSTREAM_SHA=$(git -C nlab-content-html rev-parse --short HEAD)
+          UPSTREAM_MSG=$(git -C nlab-content-html log -1 --format=%s)
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${SNAPSHOT_DATE}"
+          fi
+          ZIM_FILE="nlab_en_all_${YEAR_MONTH}.zim"
+
+          echo "snapshot_date=${SNAPSHOT_DATE}" >> "$GITHUB_OUTPUT"
+          echo "year_month=${YEAR_MONTH}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "upstream_msg=${UPSTREAM_MSG}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "zim_file=${ZIM_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify ZIM archive
+        run: |
+          uv run build_nlab_zim.py \
+            --repo nlab-content-html \
+            --output "${{ steps.meta.outputs.zim_file }}" \
+            --date "${{ steps.meta.outputs.snapshot_date }}" \
+            --strict-assets
+          sha256sum "${{ steps.meta.outputs.zim_file }}" > SHA256SUMS.txt
+          ls -lh "${{ steps.meta.outputs.zim_file }}" SHA256SUMS.txt
+
+      - name: Upload workflow artifact (dry run)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == false
+        uses: actions/upload-artifact@v4
+        with:
+          name: nlab-zim-${{ steps.meta.outputs.snapshot_date }}
+          path: |
+            ${{ steps.meta.outputs.zim_file }}
+            SHA256SUMS.txt
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'workflow_dispatch' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ZIM_FILE: ${{ steps.meta.outputs.zim_file }}
+          SNAPSHOT_DATE: ${{ steps.meta.outputs.snapshot_date }}
+          UPSTREAM_SHA: ${{ steps.meta.outputs.upstream_sha }}
+          UPSTREAM_MSG: ${{ steps.meta.outputs.upstream_msg }}
+        run: |
+          SIZE=$(du -h "$ZIM_FILE" | cut -f1)
+          NOTES=$(cat <<EOF
+          Offline Kiwix ZIM build of the [nLab](https://ncatlab.org/nlab/show/HomePage) wiki.
+
+          - **Source:** [ncatlab/nlab-content-html](https://github.com/ncatlab/nlab-content-html) @ \`${UPSTREAM_SHA}\` (${SNAPSHOT_DATE})
+          - **Upstream commit:** ${UPSTREAM_MSG}
+          - **File:** \`${ZIM_FILE}\` (${SIZE})
+
+          Open the \`.zim\` file with [Kiwix](https://kiwix.org/).
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIM_FILE" SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$ZIM_FILE" SHA256SUMS.txt \
+              --title "nLab ZIM (${SNAPSHOT_DATE})" \
+              --notes "$NOTES"
+          fi

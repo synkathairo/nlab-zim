@@ -1,0 +1,13 @@
+# Cloned upstream content and cached assets
+nlab-content-html/
+_zim_assets/
+
+# Build outputs
+*.zim
+SHA256SUMS.txt
+
+# Python & macOS
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
