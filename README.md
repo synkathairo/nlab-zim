@@ -6,7 +6,7 @@ Builds an offline [Kiwix](https://kiwix.org/) `.zim` archive of the [nLab](https
 
 - Packages all ~20,800+ nLab pages with native MathML and inline SVG diagrams into a single compressed `.zim` (~66 MB) with full-text search and title autocomplete
 - Rewrites internal `/nlab/show/...` links to relative offline paths (including `∞` ↔ `infinity` normalization and slash-containing titles)
-- Bundles nLab's stylesheets and JavaScript (including patched `thm_numbering.js` so automatic section and theorem numbering works in HTML5 Kiwix viewers)
+- Bundles nLab's stylesheets and JavaScript from [`ncatlab/nlab`](https://github.com/ncatlab/nlab/tree/master/public) (including patched `thm_numbering.js` so automatic section and theorem numbering works in HTML5 Kiwix viewers)
 - Strips online-only edit/search/history chrome and generates an alphabetical **All Pages** index plus per-category index pages
 - Verifies ZIM checksum and search index after building
 

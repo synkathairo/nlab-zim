@@ -56,7 +56,6 @@ JAVASCRIPTS = [
 ]
 
 ASSET_BASES = [
-    "https://ncatlab.org",
     "https://raw.githubusercontent.com/ncatlab/nlab/master/public",
 ]
 
