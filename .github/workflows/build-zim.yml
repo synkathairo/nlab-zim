@@ -1,9 +1,9 @@
 name: Build nLab ZIM
 
 on:
-  # schedule:
-  #   # Run monthly on the 1st at 04:00 UTC
-  #   - cron: "0 4 1 * *"
+  schedule:
+    # Run monthly on the 1st at 04:00 UTC
+    - cron: "0 4 1 * *"
   workflow_dispatch:
     inputs:
       publish_release:
@@ -28,10 +28,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout nlab-zim
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v10
         with:
           enable-cache: true
 
@@ -71,7 +71,7 @@ jobs:
 
       - name: Upload workflow artifact (dry run)
         if: github.event_name == 'workflow_dispatch' && inputs.publish_release == false
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nlab-zim-${{ steps.meta.outputs.snapshot_date }}
           path: |
