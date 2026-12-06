@@ -1,5 +1,6 @@
 # Cloned upstream content and cached assets
 nlab-content-html/
+nlab-content/
 _zim_assets/
 
 # Build outputs

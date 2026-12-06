@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.10,<3.14"
-# dependencies = ["libzim"]
-# ///
 """Build an offline Kiwix ZIM archive from ncatlab/nlab-content-html.
 
 Usage:

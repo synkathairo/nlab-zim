@@ -61,7 +61,7 @@ jobs:
 
       - name: Build and verify ZIM archive
         run: |
-          uv run build_nlab_zim.py \
+          uv run --locked build_nlab_zim.py \
             --repo nlab-content-html \
             --output "${{ steps.meta.outputs.zim_file }}" \
             --date "${{ steps.meta.outputs.snapshot_date }}" \

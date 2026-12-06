@@ -1,0 +1,10 @@
+[project]
+name = "nlab-zim"
+version = "0.1.0"
+description = "Build an offline Kiwix ZIM archive of the nLab wiki from ncatlab/nlab-content-html."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "libzim",
+]
