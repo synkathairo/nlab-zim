@@ -18,11 +18,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import json
 import os
 import re
 import struct
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -37,6 +39,9 @@ from libzim.search import Query, Searcher
 from libzim.writer import Creator, Hint, Item, StringProvider
 
 DEFAULT_REPO_URL = "https://github.com/ncatlab/nlab-content-html.git"
+DEFAULT_CONTENT_TARBALL_URL = (
+    "https://github.com/ncatlab/nlab-content/archive/refs/heads/master.tar.gz"
+)
 
 STYLESHEETS = [
     "instiki.css",
@@ -224,13 +229,21 @@ RE_CATEGORY_LINK = re.compile(
     r'href=(["\'])/nlab/all_pages/([^"\'#?]+)\1'
 )
 RE_NLAB_SHOW = re.compile(
-    r'href=(["\'])/nlab/show/([^"\']+)\1'
+    r'href=(["\'])(?:https?://(?:www\.)?ncatlab\.org)?/nlab/show/([^"\']+)\1'
 )
 RE_NLAB_ALL_PAGES = re.compile(
     r'href=(["\'])/nlab/all_pages\1'
 )
 RE_ROOT_RELATIVE_NLAB = re.compile(
     r'(href|src)=(["\'])(/(?:nlab|nlabmeta)/[^"\']+)\2'
+)
+RE_NOWIKI_OR_CODE = re.compile(
+    r"<nowiki>.*?</nowiki>|<pre\b[^>]*>.*?</pre>|`[^`\n]+`",
+    re.DOTALL | re.IGNORECASE,
+)
+RE_REDIRECT_DIRECTIVE = re.compile(
+    r"\[\[!redirects\s+([^\]\s\r\n][^\]\r\n]*?)\s*\]\]",
+    re.IGNORECASE,
 )
 
 
@@ -243,6 +256,11 @@ def category_slug(cat_name: str) -> str:
     """Return a deterministic flat ZIM filename for a category page."""
     digest = hashlib.sha1(cat_name.lower().encode("utf-8")).hexdigest()[:10]
     return f"cat_{digest}"
+
+
+def redirect_slug(alias: str) -> str:
+    """Return a deterministic flat ZIM path suffix for a redirect alias."""
+    return hashlib.sha1(alias.encode("utf-8")).hexdigest()[:12]
 
 
 def clone_or_update_repo(repo_dir: Path, repo_url: str) -> None:
@@ -446,6 +464,156 @@ def fetch_assets(
     return css_files, js_files
 
 
+def extract_redirects_from_markdown(md_text: str) -> list[str]:
+    """Extract Instiki [[!redirects ...]] aliases from a page's Markdown source."""
+    cleaned = RE_NOWIKI_OR_CODE.sub("", md_text)
+    return [
+        m.group(1).strip()
+        for m in RE_REDIRECT_DIRECTIVE.finditer(cleaned)
+        if m.group(1).strip()
+    ]
+
+
+def _dedup_redirects(pairs: list[tuple[str, str]]) -> dict[str, str]:
+    """Deterministically collapse (page_id, alias) pairs into alias -> page_id."""
+    pairs.sort(key=lambda item: (int(item[0]) if item[0].isdigit() else 0, item[0], item[1]))
+    result: dict[str, str] = {}
+    for page_id, alias in pairs:
+        result.setdefault(alias, page_id)
+    return result
+
+
+def load_redirects_from_dir(content_repo: Path) -> dict[str, str]:
+    """Scan a local nlab-content checkout's pages/ directory for [[!redirects ...]]."""
+    pages_dir = content_repo / "pages"
+    if not pages_dir.is_dir():
+        raise RuntimeError(f"{pages_dir} does not exist inside --content-repo {content_repo}")
+    pairs: list[tuple[str, str]] = []
+    for root, _dirs, files in os.walk(pages_dir):
+        if "content.md" not in files:
+            continue
+        root_path = Path(root)
+        page_id = root_path.name
+        md_text = (root_path / "content.md").read_text(encoding="utf-8", errors="replace")
+        for alias in extract_redirects_from_markdown(md_text):
+            pairs.append((page_id, alias))
+    return _dedup_redirects(pairs)
+
+
+def load_redirects_from_tarball(tarball_url: str) -> dict[str, str]:
+    """Stream nlab-content's master.tar.gz and extract [[!redirects ...]] in memory."""
+    req = urllib.request.Request(
+        tarball_url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; nlab-zim-builder/1.0)"},
+    )
+    pairs: list[tuple[str, str]] = []
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        with tarfile.open(fileobj=resp, mode="r|gz") as tar:
+            for member in tar:
+                if not member.isfile() or not member.name.endswith("/content.md"):
+                    continue
+                page_id = Path(member.name).parent.name
+                extracted = tar.extractfile(member)
+                if extracted is None:
+                    continue
+                md_text = extracted.read().decode("utf-8", errors="replace")
+                for alias in extract_redirects_from_markdown(md_text):
+                    pairs.append((page_id, alias))
+    return _dedup_redirects(pairs)
+
+
+def _read_redirect_cache(cache_path: Path) -> dict[str, str] | None:
+    if not cache_path.exists() or cache_path.stat().st_size == 0:
+        return None
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+    except (OSError, ValueError) as exc:
+        print(f"  warning: ignoring unreadable redirect cache {cache_path} ({exc})", file=sys.stderr)
+    return None
+
+
+def fetch_redirects(
+    assets_dir: Path,
+    content_repo: Path | None,
+    tarball_url: str,
+    no_fetch: bool,
+    strict_assets: bool,
+    refresh: bool,
+) -> dict[str, str]:
+    """Load nLab redirect aliases (alias -> page_id) from local repo, cache, or tarball."""
+    if content_repo is not None:
+        t0 = time.time()
+        print(f"Scanning redirects from {content_repo}...")
+        redirects = load_redirects_from_dir(content_repo)
+        print(f"Loaded {len(redirects):,} redirects from {content_repo} in {time.time() - t0:.1f}s")
+        return redirects
+
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = assets_dir / "redirects.json"
+    cached = _read_redirect_cache(cache_path)
+    if cached is not None and not refresh:
+        print(f"Loaded {len(cached):,} cached redirects from {cache_path}")
+        return cached
+
+    if no_fetch:
+        if cached is not None:
+            print(f"Loaded {len(cached):,} cached redirects from {cache_path}")
+            return cached
+        if strict_assets:
+            raise RuntimeError(
+                "No cached redirects.json available with --no-fetch and --strict-assets"
+            )
+        print("  skipping redirect download (--no-fetch and no cached redirects.json)")
+        return {}
+
+    t0 = time.time()
+    print(f"Streaming redirects from {tarball_url}...")
+    try:
+        redirects = load_redirects_from_tarball(tarball_url)
+    except (urllib.error.URLError, tarfile.TarError, TimeoutError, OSError) as exc:
+        if strict_assets:
+            raise RuntimeError(f"Failed to fetch redirects (--strict-assets): {exc}") from exc
+        if cached is not None:
+            print(
+                f"  warning: failed to refresh redirects ({exc}); using cached {cache_path}",
+                file=sys.stderr,
+            )
+            return cached
+        print(
+            f"  warning: failed to fetch redirects ({exc}); continuing without redirects",
+            file=sys.stderr,
+        )
+        return {}
+
+    tmp_path = cache_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(redirects, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    tmp_path.replace(cache_path)
+    print(f"Fetched and cached {len(redirects):,} redirects in {time.time() - t0:.1f}s")
+    return redirects
+
+
+def apply_redirects(
+    redirects: dict[str, str],
+    kept_ids: set[str],
+    name_to_id: dict[str, str],
+    norm_to_id: dict[str, str],
+) -> list[tuple[str, str]]:
+    """Register redirect aliases into lookup maps without overriding canonical pages."""
+    active: list[tuple[str, str]] = []
+    for alias, target_id in redirects.items():
+        if target_id not in kept_ids:
+            continue
+        if alias in name_to_id:
+            # Per Instiki's Redirect rule, if a page with this name exists, redirect has no effect
+            continue
+        name_to_id[alias] = target_id
+        norm_to_id.setdefault(normalize_name(alias), target_id)
+        active.append((alias, target_id))
+    return active
+
+
 def scan_pages(
     pages_dir: Path,
     limit: int | None = None,
@@ -553,28 +721,40 @@ def rewrite_html(
     text = RE_CATEGORY_LINK.sub(replace_category, text)
     text = RE_NLAB_ALL_PAGES.sub(r'href=\1all_pages\1', text)
 
-    # 4. Rewrite internal /nlab/show/<target> links
+    # 4. Rewrite internal /nlab/show/<target> links (both relative and absolute ncatlab.org URLs)
     def replace_show_link(match: re.Match[str]) -> str:
         quote = match.group(1)
         raw_target = match.group(2)
-        split = urlsplit(raw_target)
+        unescaped_target = html.unescape(raw_target)
+        split = urlsplit(unescaped_target)
         path_part = split.path
         fragment = f"#{split.fragment}" if split.fragment else ""
 
         if path_part.startswith("diff/") or path_part.endswith("/cite"):
             return f"href={quote}https://ncatlab.org/nlab/show/{raw_target}{quote}"
 
-        decoded = unquote_plus(path_part)
-        target_id = name_to_id.get(decoded)
-        if target_id is None:
-            # Try %20-only decoding in case '+' was literal in a page title
-            target_id = name_to_id.get(unquote(path_part))
-        if target_id is None:
-            target_id = norm_to_id.get(normalize_name(decoded))
+        candidates = [path_part]
+        stripped_path = path_part.rstrip("/")
+        if stripped_path and stripped_path != path_part:
+            candidates.append(stripped_path)
+
+        target_id: str | None = None
+        for candidate in candidates:
+            decoded_plus = unquote_plus(candidate)
+            decoded_pct = unquote(candidate)
+            target_id = (
+                name_to_id.get(decoded_plus)
+                or name_to_id.get(decoded_pct)
+                or norm_to_id.get(normalize_name(decoded_plus))
+                or norm_to_id.get(normalize_name(decoded_pct))
+            )
+            if target_id is not None:
+                break
 
         if target_id is not None:
             stats["links_resolved"] += 1
-            return f"href={quote}{target_id}{fragment}{quote}"
+            safe_fragment = html.escape(fragment, quote=True) if fragment else ""
+            return f"href={quote}{target_id}{safe_fragment}{quote}"
 
         stats["links_unresolved"] += 1
         return f"href={quote}https://ncatlab.org/nlab/show/{raw_target}{quote}"
@@ -753,6 +933,27 @@ def main() -> int:
         default=DEFAULT_REPO_URL,
         help=f"Git URL used with --clone (default: {DEFAULT_REPO_URL})",
     )
+    parser.add_argument(
+        "--content-repo",
+        type=Path,
+        default=None,
+        help="Optional local nlab-content (Markdown) checkout for [[!redirects ...]] aliases",
+    )
+    parser.add_argument(
+        "--content-tarball-url",
+        default=DEFAULT_CONTENT_TARBALL_URL,
+        help=f"Tarball URL for nlab-content redirects (default: {DEFAULT_CONTENT_TARBALL_URL})",
+    )
+    parser.add_argument(
+        "--refresh-redirects",
+        action="store_true",
+        help="Re-download redirects.json from nlab-content even if cached",
+    )
+    parser.add_argument(
+        "--no-redirects",
+        action="store_true",
+        help="Skip loading nLab [[!redirects ...]] aliases",
+    )
     parser.add_argument("--output", type=Path, default=Path("nlab.zim"), help="Output ZIM path (default: nlab.zim)")
     parser.add_argument("--assets-dir", type=Path, default=Path("_zim_assets"), help="Directory to cache downloaded CSS/JS")
     parser.add_argument("--date", default=None, help="Override ZIM Date metadata (YYYY-MM-DD)")
@@ -788,6 +989,21 @@ def main() -> int:
     print(f"Scanning {pages_dir}...")
     pages, name_to_id, norm_to_id, home_id = scan_pages(pages_dir, limit=args.limit)
     print(f"Found {len(pages):,} pages (HomePage = p/{home_id}, snapshot = {snapshot_date}) in {time.time() - t0:.1f}s")
+
+    active_redirects: list[tuple[str, str]] = []
+    if not args.no_redirects:
+        raw_redirects = fetch_redirects(
+            assets_dir=args.assets_dir,
+            content_repo=args.content_repo,
+            tarball_url=args.content_tarball_url,
+            no_fetch=args.no_fetch,
+            strict_assets=args.strict_assets,
+            refresh=args.refresh_redirects or (args.clone and not args.no_fetch),
+        )
+        kept_ids = {pid for pid, _, _ in pages}
+        active_redirects = apply_redirects(raw_redirects, kept_ids, name_to_id, norm_to_id)
+        if active_redirects:
+            print(f"Applied {len(active_redirects):,} redirect aliases to link index")
 
     categories: dict[str, list[tuple[str, str]]] = defaultdict(list)
     stats = {"links_resolved": 0, "links_unresolved": 0}
@@ -833,6 +1049,15 @@ def main() -> int:
         # Add HomePage redirect at root for convenience
         creator.add_redirection("HomePage", "HomePage", f"p/{home_id}", {Hint.FRONT_ARTICLE: False})
 
+        # Add ZIM redirect entries for nLab [[!redirects ...]] aliases so title search finds them
+        seen_redirect_paths: set[str] = set()
+        for alias, target_id in active_redirects:
+            rpath = f"r/{redirect_slug(alias)}"
+            if rpath in seen_redirect_paths:
+                continue
+            seen_redirect_paths.add(rpath)
+            creator.add_redirection(rpath, alias, f"p/{target_id}", {Hint.FRONT_ARTICLE: True})
+
         # Stream all nLab pages
         total = len(pages)
         for idx, (page_id, name, html_path) in enumerate(pages, start=1):
@@ -877,9 +1102,11 @@ def main() -> int:
 
     total_time = time.time() - t0
     print(f"Done in {total_time:.1f}s!")
+    unresolved_label = "missing/unmatched" if active_redirects else "redirects/missing"
     print(
         f"Internal links: {stats['links_resolved']:,} resolved locally, "
-        f"{stats['links_unresolved']:,} pointed to ncatlab.org (redirects/missing)"
+        f"{stats['links_unresolved']:,} pointed to ncatlab.org ({unresolved_label}); "
+        f"{len(seen_redirect_paths):,} ZIM redirects added"
     )
     verify_zim(output_path)
     return 0
