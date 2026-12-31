@@ -55,3 +55,12 @@ jobs:
             --volume "$RUNNER_TEMP/nlab-zim-output:/out" \
             nlab-zim:test
           test -s "$RUNNER_TEMP/nlab-zim-output/nlab.zim"
+
+      - name: Upload generated ZIM for inspection
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nlab-zim-test-${{ github.run_id }}
+          path: ${{ runner.temp }}/nlab-zim-output/*.zim
+          if-no-files-found: warn
+          retention-days: 7
