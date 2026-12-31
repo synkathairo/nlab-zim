@@ -1,0 +1,57 @@
+name: Test ZIM builder container
+
+on:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - "build_nlab_zim.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/test-container.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - "build_nlab_zim.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/test-container.yml"
+  workflow_dispatch:
+    inputs:
+      full_build:
+        description: "Build and verify the full ZIM (instead of the quick smoke test)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build container image
+        run: docker build --pull --tag nlab-zim:test .
+
+      - name: Build and verify a small ZIM in the container
+        if: github.event_name != 'workflow_dispatch' || inputs.full_build != true
+        run: |
+          mkdir -p "$RUNNER_TEMP/nlab-zim-output"
+          docker run --rm \
+            --volume "$RUNNER_TEMP/nlab-zim-output:/out" \
+            nlab-zim:test \
+            --clone --limit 10 --no-index --output /out/smoke.zim
+          test -s "$RUNNER_TEMP/nlab-zim-output/smoke.zim"
+
+      - name: Build and verify a full ZIM in the container
+        if: github.event_name == 'workflow_dispatch' && inputs.full_build == true
+        run: |
+          mkdir -p "$RUNNER_TEMP/nlab-zim-output"
+          docker run --rm \
+            --volume "$RUNNER_TEMP/nlab-zim-output:/out" \
+            nlab-zim:test
+          test -s "$RUNNER_TEMP/nlab-zim-output/nlab.zim"

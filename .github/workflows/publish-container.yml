@@ -1,0 +1,44 @@
+name: Publish ZIM builder container
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "Dockerfile"
+      - "build_nlab_zim.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/publish-container.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push image
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          IMAGE="ghcr.io/${REPOSITORY,,}"
+          TAGS=(--tag "$IMAGE:sha-${GITHUB_SHA::12}")
+          if [ "$REF_TYPE" = "branch" ] && [ "$REF_NAME" = "main" ]; then
+            TAGS+=(--tag "$IMAGE:latest")
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAGS+=(--tag "$IMAGE:$REF_NAME")
+          fi
+          docker buildx build --push "${TAGS[@]}" .

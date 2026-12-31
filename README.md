@@ -47,3 +47,14 @@ uv run build_nlab_zim.py --repo /path/to/nlab-content-html --output nlab.zim
 [`.github/workflows/build-zim.yml`](.github/workflows/build-zim.yml) runs automatically on the **1st of each month** (and can be triggered anytime via **Actions → Build nLab ZIM → Run workflow**).
 
 It shallow-clones `ncatlab/nlab-content-html`, builds and verifies `nlab_en_all_YYYY-MM.zim` with `--strict-assets`, and publishes the `.zim` file and `SHA256SUMS.txt` to **GitHub Releases**.
+
+## Build with Docker
+
+The GHCR image is a builder: each run can clone the latest `ncatlab/nlab-content-html` and create a fresh ZIM. The output directory must be mounted so the archive is available on the host:
+
+```bash
+mkdir -p output
+docker run --rm -v "$PWD/output:/out" ghcr.io/synkathairo/nlab-zim:latest
+```
+
+By default, the image clones the latest `ncatlab/nlab-content-html` and writes `/out/nlab.zim`. Override the default arguments after the image name when you need a smaller test build, for example `--clone --limit 10 --no-index --output /out/smoke.zim`. `.github/workflows/test-container.yml` runs a quick smoke build on pull requests and pushes to `main`; its manual run defaults to a full ZIM build. The image is published by `.github/workflows/publish-container.yml` on pushes to `main`, version tags (`v*`), or a manual workflow run. `latest` tracks `main`; version tags are also published as matching image tags.
